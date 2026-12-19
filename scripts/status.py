@@ -1,5 +1,16 @@
 """Project only operational fields; never return raw reports, credentials or RFID IDs."""
 
+# P2S HMS 0500-0100-0003-0004 concerns video storage only, not the print file.
+VIDEO_SPACE = {"attr": 0x05000100, "code": 0x00030004}
+
+
+def print_fault(view):
+    return (
+        view["print_error"] not in (0, "0")
+        or view["motion_error"] not in (0, "0")
+        or view["hms"] not in ([], [VIDEO_SPACE])
+    )
+
 
 def status(p):
     ams = p.get("ams", {})

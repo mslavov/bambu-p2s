@@ -1,14 +1,19 @@
 """Finite command set. Plan from live state, ask locally, recheck, then send once."""
 
 import fcntl
+import hashlib
 import json
 import secrets
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 from scripts import lan, storage
-from scripts.status import status
+from scripts.status import print_fault, status
+
+APPROVAL_SECONDS = 120
 
 
 def selected(view, slots):
@@ -101,11 +106,7 @@ def plan(action, view, *, slots=(), heat=None, job=None):
     if view["state"] not in states.get(action, ("IDLE", "FINISH")):
         raise ValueError(f"{action} blocked by printer state. Check status.")
     if action not in ("pause", "stop", "cooldown"):
-        if (
-            view["print_error"] not in (0, "0")
-            or view["motion_error"] not in (0, "0")
-            or view["hms"] != []
-        ):
+        if print_fault(view) or (action != "start" and view["hms"]):
             raise ValueError("Unconfirmed health or printer warning. Inspect the touchscreen.")
         if action != "resume" and (
             view["ams_status"] not in (0, "0") or view["stage"] not in (-1, 255)
@@ -131,6 +132,9 @@ def plan(action, view, *, slots=(), heat=None, job=None):
     if action == "start":
         if float(view["nozzle_mm"] or 0) != 0.4:
             raise ValueError("Need a confirmed 0.4 mm nozzle.")
+        intent["job_id"] = view["job_id"]
+        if view["hms"]:
+            intent["warning"] = "USB video storage low. Recording unavailable; timelapse disabled."
         intent["job"] = job
         for spool, grams, color in zip(
             intent["ams"], job["grams_by_filament"], job["colors"], strict=True
@@ -148,6 +152,12 @@ def confirm(intent):
     print(
         "ADULT: Check printer, job and slots. Keep hands clear. Heating and motion may start.\nFor start: trusted slice, empty clean Textured PEI plate seated. Stay for layer 1.\nFor maintenance: supervise until cool; use cooldown when finished. Stop cancels the print."
     )
+    if intent["action"] == "start":
+        if input(
+            "Plate empty, clean and seated, everyone clear, start this print? [y/N] "
+        ).strip().lower() not in ("y", "yes"):
+            raise ValueError("Cancelled.")
+        return
     token = f"{intent['action'].upper()} {secrets.token_hex(3)}"
     if input(f"Type {token} to confirm this action once: ") != token:
         raise ValueError("Cancelled.")
@@ -163,7 +173,61 @@ def exclusive():
         yield
 
 
-def run(printer, action, *, execute=False, path=None, **options):
+def preview_digest(printer, intent):
+    # Bind approval to the paired device and entire plan without persisting user data.
+    data = json.dumps([printer.serial, printer.pins, intent], sort_keys=True)
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def prepare_preview(printer, intent):
+    record = {
+        "id": secrets.token_hex(16),
+        "digest": preview_digest(printer, intent),
+        "issued": time.time(),
+    }
+    with tempfile.NamedTemporaryFile(mode="w", dir=lan.CONFIG.parent, delete=False) as tmp:
+        json.dump(record, tmp)
+    Path(tmp.name).replace(lan.CONFIG.with_name("start-preview.json"))
+    return {
+        "preview_only": intent,
+        "preview_id": record["id"],
+        "expires_in_seconds": APPROVAL_SECONDS,
+    }
+
+
+def consume_preview(printer, intent, preview_id):
+    # Called under the printer lock. Spend the preview before any possible command send.
+    path = lan.CONFIG.with_name("start-preview.json")
+    try:
+        record = json.loads(path.read_text())
+    except FileNotFoundError:
+        raise ValueError("No pending print preview. Prepare and ask again.") from None
+    if record["id"] != preview_id:
+        raise ValueError("Preview superseded. Prepare and ask again.")
+    path.unlink()
+    age = time.time() - record["issued"]
+    if not 0 <= age < APPROVAL_SECONDS or record["digest"] != preview_digest(printer, intent):
+        raise ValueError("Preview changed or expired. Prepare and ask again.")
+    return age
+
+
+def run(
+    printer,
+    action,
+    *,
+    execute=False,
+    path=None,
+    prepare=False,
+    approved_preview=None,
+    plate_clear=False,
+    **options,
+):
+    chat = approved_preview is not None or plate_clear
+    if (prepare and execute) or ((chat or prepare) and action != "start"):
+        raise ValueError("Use --prepare only for a print preview, never with --execute.")
+    if chat and not (approved_preview and plate_clear and execute):
+        raise ValueError("Chat starts require --execute, --approved-preview ID and --plate-clear.")
+
     def current():
         view = status(lan.exchange(printer))
         intent = plan(action, view, **options)
@@ -172,17 +236,24 @@ def run(printer, action, *, execute=False, path=None, **options):
             intent["usb_detected"] = view["usb_mounted"]
         return intent
 
-    if not execute:
+    if not execute and not prepare:
         return {"preview_only": current()}
     with exclusive():
         intent = current()
         if path and not intent["usb_detected"]:
             raise ValueError("No USB storage reported. Check the printer touchscreen.")
-        then = time.monotonic()
-        confirm(intent)
+        if prepare:
+            storage.transfer(printer, path, options["job"])
+            return prepare_preview(printer, intent)
+        if chat:
+            age = consume_preview(printer, intent, approved_preview)
+            then = time.monotonic() - age
+        else:
+            then = time.monotonic()
+            confirm(intent)
         if action == "start":
             storage.transfer(printer, path, options["job"])
         check = current()
-        if check != intent or time.monotonic() - then > 120:
+        if check != intent or time.monotonic() - then >= APPROVAL_SECONDS:
             raise ValueError("State changed or approval expired. Review again.")
         return lan.exchange(printer, intent["request"])

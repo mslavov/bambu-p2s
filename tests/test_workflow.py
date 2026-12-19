@@ -220,3 +220,113 @@ def test_usb_does_not_confuse_video_quota_with_mount(tmp_path, monkeypatch):
     assert status(data)["timelapse_free_kb"] is None
     run(parser().parse_args(cmd + ["--execute"]))
     transfer.assert_called_once_with(None, job, JOB, upload=True)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "expired",
+        "replaced",
+        "different_file",
+        "different_printer",
+        "changed_slot",
+        "failed_readback",
+        "unknown_outcome",
+    ],
+)
+def test_chat_print_is_bound_and_single_use(monkeypatch, tmp_path, case):
+    from scripts import artifact
+
+    printer = Mock(serial="test", pins={"8883": "stub"})
+    monkeypatch.setattr(lan, "CONFIG", tmp_path / "printer.json")
+    lan.CONFIG.touch()
+    monkeypatch.setattr(lan, "load", lambda: printer)
+    job = JOB.copy()
+    monkeypatch.setattr(artifact, "inspect_job", lambda path: job.copy())
+    data = report()
+    writes = []
+
+    def exchange(p, command=None):
+        if command is None:
+            return data
+        writes.append(command)
+        if case == "unknown_outcome":
+            raise RuntimeError("No acknowledgement")
+        return {"reply": "ok"}
+
+    monkeypatch.setattr(lan, "exchange", exchange)
+    monkeypatch.setattr(
+        actions, "confirm", lambda intent: pytest.fail("Unexpected terminal prompt")
+    )
+    transfer = Mock()
+    monkeypatch.setattr(storage, "transfer", transfer)
+    clock = Mock(return_value=1000)
+    monkeypatch.setattr(actions.time, "time", clock)
+    cmd = ["start", "example.gcode.3mf", "--slots", "4"]
+
+    def call(*args):
+        return run(parser().parse_args([*cmd, *args]))
+
+    preview = call("--prepare")
+    assert not writes and transfer.call_count == 1
+    assert (tmp_path / "start-preview.json").stat().st_mode & 0o777 == 0o600
+    approved = ["--execute", "--approved-preview", preview["preview_id"], "--plate-clear"]
+    for flags in [
+        approved[:-1],
+        approved[1:],
+        ["--execute", "--plate-clear"],
+        ["--prepare", "--execute"],
+    ]:
+        with pytest.raises(ValueError):
+            call(*flags)
+    if case == "expired":
+        clock.return_value += 120
+    elif case == "replaced":
+        call("--prepare")
+    elif case == "different_file":
+        job["sha256"] = "b" * 64
+    elif case == "different_printer":
+        printer.serial = "other"
+    elif case == "changed_slot":
+        data["ams"]["ams"][0]["tray"][3]["tray_color"] = "FFFFFFFF"
+    elif case == "failed_readback":
+        transfer.side_effect = ValueError("bad digest")
+    if case == "ok":
+        assert call(*approved) == {"reply": "ok"}
+        assert transfer.call_count == 2
+    else:
+        with pytest.raises(RuntimeError if case == "unknown_outcome" else ValueError):
+            call(*approved)
+    with pytest.raises(ValueError, match="No pending|superseded"):
+        call(*approved)
+    assert len(writes) == (case in ("ok", "unknown_outcome"))
+    assert all(w["command"] == "project_file" for w in writes)
+
+
+def test_only_recording_notice_allows_print_and_watch(monkeypatch, capsys):
+    import cli
+
+    notice = {"attr": 83886336, "code": 196612}
+    data = report() | {"hms": [notice]}
+    preview = actions.plan("start", status(data), job=JOB, slots=[4])
+    assert "warning" in preview and not preview["request"]["timelapse"]
+    with pytest.raises(ValueError):
+        actions.plan("home", status(data))
+    fault = data | {"hms": [notice, {"attr": 0, "code": 123}]}
+    with pytest.raises(ValueError):
+        actions.plan("start", status(fault), job=JOB, slots=[4])
+    exchange = Mock(side_effect=[x | {"gcode_state": "RUNNING"} for x in (data, fault)])
+    monkeypatch.setattr(lan, "exchange", exchange)
+    monkeypatch.setattr(cli.time, "sleep", lambda delay: None)
+    cli.watch(None, 5)
+    assert len(capsys.readouterr().out.splitlines()) == 2
+
+
+@pytest.mark.parametrize("answer", ["", "no", "yes"])
+def test_manual_print_confirmation(monkeypatch, answer):
+    monkeypatch.setattr(actions.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(actions.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda question: answer)
+    with nullcontext() if answer == "yes" else pytest.raises(ValueError, match="Cancelled"):
+        actions.confirm({"action": "start"})

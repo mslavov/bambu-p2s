@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from scripts import actions, artifact, camera, lan, pair, storage
-from scripts.status import status
+from scripts.status import print_fault, status
 
 
 def parser():
@@ -50,11 +50,26 @@ def parser():
         cmd.add_argument(
             "--execute",
             action="store_true",
-            help="Perform upload or ask adult for one-time physical approval.",
+            help="Execute instead of previewing. Requires approval for physical actions.",
         )
         if name in ("upload", "start"):
             cmd.add_argument("file", type=Path)
         if name == "start":
+            cmd.add_argument(
+                "--prepare",
+                action="store_true",
+                help="Verify staged file and prepare one chat preview for 120 seconds.",
+            )
+            cmd.add_argument(
+                "--approved-preview",
+                metavar="ID",
+                help="Only after an adult approves this exact preview in chat. Requires --execute --plate-clear.",
+            )
+            cmd.add_argument(
+                "--plate-clear",
+                action="store_true",
+                help="The adult has just confirmed an empty, clean, seated plate and clear mechanism.",
+            )
             cmd.add_argument(
                 "--slots",
                 nargs="+",
@@ -77,11 +92,7 @@ def watch(printer, seconds):
     while True:
         view = status(lan.exchange(printer))
         print(json.dumps(view), flush=True)
-        if (
-            view["state"] in ("FINISH", "IDLE", "FAILED")
-            or view["hms"]
-            or any(view[k] not in ("0", 0) for k in ("print_error", "motion_error"))
-        ):
+        if view["state"] in ("FINISH", "IDLE", "FAILED") or print_fault(view):
             return
         time.sleep(seconds)
 
@@ -128,7 +139,14 @@ def run(args):
                         "Need idle printer and mounted USB drive large enough for job."
                     )
                 return storage.transfer(printer, args.file, job, upload=True)
-        options.update(job=job, slots=args.slots, path=args.file)
+        options.update(
+            job=job,
+            slots=args.slots,
+            path=args.file,
+            prepare=args.prepare,
+            approved_preview=args.approved_preview,
+            plate_clear=args.plate_clear,
+        )
     elif action == "load":
         options["slots"] = [args.slot]
     elif action == "heat":
