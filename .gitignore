@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.3mf
+*.jpg
+.env*
+
+# Local secrets and printer artifacts
+printer.json
+*.gcode
+*.jpeg
+*.pem
+*.key
