@@ -227,6 +227,7 @@ def test_usb_does_not_confuse_video_quota_with_mount(tmp_path, monkeypatch):
     [
         "ok",
         "expired",
+        "expired_during_readback",
         "replaced",
         "different_file",
         "different_printer",
@@ -235,7 +236,8 @@ def test_usb_does_not_confuse_video_quota_with_mount(tmp_path, monkeypatch):
         "unknown_outcome",
     ],
 )
-def test_chat_print_is_bound_and_single_use(monkeypatch, tmp_path, case):
+@pytest.mark.parametrize("review_first", [False, True])
+def test_chat_print_is_bound_and_single_use(monkeypatch, tmp_path, case, review_first):
     from scripts import artifact
 
     printer = Mock(serial="test", pins={"8883": "stub"})
@@ -268,8 +270,19 @@ def test_chat_print_is_bound_and_single_use(monkeypatch, tmp_path, case):
     def call(*args):
         return run(parser().parse_args([*cmd, *args]))
 
-    preview = call("--prepare")
-    assert not writes and transfer.call_count == 1
+    prepare = ["--prepare"]
+    if review_first:
+        review = call("--review")
+        assert "preview_id" not in review and not writes
+        clock.return_value += 42 * 60  # Waiting for the adult is not a pending start.
+        prepare += ["--review-id", review["review_id"]]
+    preview = call(*prepare)
+    if review_first:
+        assert preview["preview_only"] == review["review_only"]
+        assert preview["preview_id"] != review["review_id"]
+        with pytest.raises(ValueError, match="superseded"):
+            call(*prepare)
+    assert not writes and transfer.call_count == 1 + review_first
     assert (tmp_path / "start-preview.json").stat().st_mode & 0o777 == 0o600
     approved = ["--execute", "--approved-preview", preview["preview_id"], "--plate-clear"]
     for flags in [
@@ -282,6 +295,10 @@ def test_chat_print_is_bound_and_single_use(monkeypatch, tmp_path, case):
             call(*flags)
     if case == "expired":
         clock.return_value += 120
+    elif case == "expired_during_readback":
+        transfer.side_effect = lambda *args: setattr(
+            clock, "return_value", clock.return_value + 120
+        )
     elif case == "replaced":
         call("--prepare")
     elif case == "different_file":
@@ -294,7 +311,7 @@ def test_chat_print_is_bound_and_single_use(monkeypatch, tmp_path, case):
         transfer.side_effect = ValueError("bad digest")
     if case == "ok":
         assert call(*approved) == {"reply": "ok"}
-        assert transfer.call_count == 2
+        assert transfer.call_count == 2 + review_first
     else:
         with pytest.raises(RuntimeError if case == "unknown_outcome" else ValueError):
             call(*approved)
@@ -302,6 +319,70 @@ def test_chat_print_is_bound_and_single_use(monkeypatch, tmp_path, case):
         call(*approved)
     assert len(writes) == (case in ("ok", "unknown_outcome"))
     assert all(w["command"] == "project_file" for w in writes)
+
+
+@pytest.mark.parametrize(
+    ("case", "error"),
+    [
+        ("file", "plan changed"),
+        ("printer", "plan changed"),
+        ("slots", "plan changed"),
+        ("busy", "printer state"),
+        ("usb", "bad digest"),
+        ("slow", "expired"),
+        ("superseded", "superseded"),
+    ],
+)
+def test_review_never_authorizes_start_and_rejects_drift(monkeypatch, tmp_path, case, error):
+    from scripts import artifact
+
+    printer = Mock(serial="test", pins={"8883": "stub"})
+    monkeypatch.setattr(lan, "CONFIG", tmp_path / "printer.json")
+    lan.CONFIG.touch()
+    monkeypatch.setattr(lan, "load", lambda: printer)
+    job = JOB.copy()
+    monkeypatch.setattr(artifact, "inspect_job", lambda path: job.copy())
+    data = report()
+    exchange = Mock(return_value=data)
+    monkeypatch.setattr(lan, "exchange", exchange)
+    transfer = Mock()
+    monkeypatch.setattr(storage, "transfer", transfer)
+    clock = Mock(return_value=1000)
+    monkeypatch.setattr(actions.time, "time", clock)
+    cmd = ["start", "example.gcode.3mf", "--slots", "4"]
+
+    def call(*args):
+        return run(parser().parse_args([*cmd, *args]))
+
+    review_id = call("--review")["review_id"]
+    assert transfer.call_count == 1
+    for flags in [
+        ["--review", "--execute"],
+        ["--review", "--prepare"],
+        ["--review-id", review_id],
+        ["--execute", "--approved-preview", review_id, "--plate-clear"],
+    ]:
+        with pytest.raises(ValueError):
+            call(*flags)
+    if case == "file":
+        job["sha256"] = "b" * 64
+    elif case == "printer":
+        printer.serial = "another"
+    elif case == "slots":
+        cmd[-1] = "2"
+    elif case == "busy":
+        data["gcode_state"] = "RUNNING"
+    elif case == "usb":
+        transfer.side_effect = ValueError("bad digest")
+    elif case == "slow":
+        transfer.side_effect = lambda *args: setattr(clock, "return_value", 1120)
+    elif case == "superseded":
+        call("--review")
+    with pytest.raises(ValueError, match=error):
+        call("--prepare", "--review-id", review_id)
+    with pytest.raises(ValueError, match="No pending|superseded"):
+        call("--prepare", "--review-id", review_id)
+    assert all(len(entry.args) == 1 for entry in exchange.call_args_list)
 
 
 def test_only_recording_notice_allows_print_and_watch(monkeypatch, capsys):

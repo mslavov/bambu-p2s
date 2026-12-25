@@ -179,35 +179,36 @@ def preview_digest(printer, intent):
     return hashlib.sha256(data.encode()).hexdigest()
 
 
-def prepare_preview(printer, intent):
+def save_plan(printer, intent, kind, issued):
     record = {
+        "kind": kind,
         "id": secrets.token_hex(16),
         "digest": preview_digest(printer, intent),
-        "issued": time.time(),
+        "issued": issued,
     }
     with tempfile.NamedTemporaryFile(mode="w", dir=lan.CONFIG.parent, delete=False) as tmp:
         json.dump(record, tmp)
     Path(tmp.name).replace(lan.CONFIG.with_name("start-preview.json"))
-    return {
-        "preview_only": intent,
-        "preview_id": record["id"],
-        "expires_in_seconds": APPROVAL_SECONDS,
-    }
+    return record["id"]
 
 
-def consume_preview(printer, intent, preview_id):
-    # Called under the printer lock. Spend the preview before any possible command send.
+def take_plan(kind, identifier):
+    # Spend a matching record under the printer lock, even if a subsequent check fails.
     path = lan.CONFIG.with_name("start-preview.json")
     try:
         record = json.loads(path.read_text())
     except FileNotFoundError:
-        raise ValueError("No pending print preview. Prepare and ask again.") from None
-    if record["id"] != preview_id:
-        raise ValueError("Preview superseded. Prepare and ask again.")
+        raise ValueError(f"No pending print {kind}. Review the job again.") from None
+    if record.get("kind") != kind or record["id"] != identifier:
+        raise ValueError(f"Print {kind} superseded or incorrect. Check the current plan.")
     path.unlink()
-    age = time.time() - record["issued"]
-    if not 0 <= age < APPROVAL_SECONDS or record["digest"] != preview_digest(printer, intent):
-        raise ValueError("Preview changed or expired. Prepare and ask again.")
+    return record
+
+
+def preview_age(issued):
+    age = time.time() - issued
+    if not 0 <= age < APPROVAL_SECONDS:
+        raise ValueError("Start preview expired. No start sent. Fresh approval required.")
     return age
 
 
@@ -217,14 +218,20 @@ def run(
     *,
     execute=False,
     path=None,
+    review=False,
+    review_id=None,
     prepare=False,
     approved_preview=None,
     plate_clear=False,
     **options,
 ):
     chat = approved_preview is not None or plate_clear
-    if (prepare and execute) or ((chat or prepare) and action != "start"):
-        raise ValueError("Use --prepare only for a print preview, never with --execute.")
+    if (review or prepare or chat) and action != "start":
+        raise ValueError("Chat reviews and approvals are only for print starts.")
+    if sum((review, prepare, execute)) > 1:
+        raise ValueError("Choose only one of --review, --prepare or --execute.")
+    if review_id is not None and not (prepare and review_id):
+        raise ValueError("Use --review-id ID only with --prepare.")
     if chat and not (approved_preview and plate_clear and execute):
         raise ValueError("Chat starts require --execute, --approved-preview ID and --plate-clear.")
 
@@ -236,24 +243,42 @@ def run(
             intent["usb_detected"] = view["usb_mounted"]
         return intent
 
-    if not execute and not prepare:
+    if not execute and not prepare and not review:
         return {"preview_only": current()}
     with exclusive():
+        issued = time.time()
+        previous = None
+        if review_id is not None:
+            previous = take_plan("review", review_id)
+        elif chat:
+            previous = take_plan("preview", approved_preview)
+            then = time.monotonic() - preview_age(previous["issued"])
         intent = current()
         if path and not intent["usb_detected"]:
             raise ValueError("No USB storage reported. Check the printer touchscreen.")
-        if prepare:
+        if previous is not None and previous["digest"] != preview_digest(printer, intent):
+            raise ValueError("Print plan changed. No start sent. Review the new plan.")
+        if review or prepare:
             storage.transfer(printer, path, options["job"])
-            return prepare_preview(printer, intent)
-        if chat:
-            age = consume_preview(printer, intent, approved_preview)
-            then = time.monotonic() - age
-        else:
+            if review:
+                return {
+                    "review_only": intent,
+                    "review_id": save_plan(printer, intent, "review", issued),
+                }
+            remaining = APPROVAL_SECONDS - preview_age(issued)
+            return {
+                "preview_only": intent,
+                "preview_id": save_plan(printer, intent, "preview", issued),
+                "expires_in_seconds": remaining,
+            }
+        if not chat:
             then = time.monotonic()
             confirm(intent)
         if action == "start":
             storage.transfer(printer, path, options["job"])
         check = current()
+        if chat:
+            preview_age(previous["issued"])  # Monotonic time can pause during system suspend.
         if check != intent or time.monotonic() - then >= APPROVAL_SECONDS:
             raise ValueError("State changed or approval expired. Review again.")
         return lan.exchange(printer, intent["request"])

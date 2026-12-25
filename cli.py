@@ -56,9 +56,19 @@ def parser():
             cmd.add_argument("file", type=Path)
         if name == "start":
             cmd.add_argument(
+                "--review",
+                action="store_true",
+                help="Verify the staged plan for adult review. Does not authorize a start.",
+            )
+            cmd.add_argument(
                 "--prepare",
                 action="store_true",
-                help="Verify staged file and prepare one chat preview for 120 seconds.",
+                help="Verify the staged file and prepare a one-use, 120-second start preview.",
+            )
+            cmd.add_argument(
+                "--review-id",
+                metavar="ID",
+                help="With --prepare, require the exact verified plan shown to the adult.",
             )
             cmd.add_argument(
                 "--approved-preview",
@@ -143,6 +153,8 @@ def run(args):
             job=job,
             slots=args.slots,
             path=args.file,
+            review=args.review,
+            review_id=args.review_id,
             prepare=args.prepare,
             approved_preview=args.approved_preview,
             plate_clear=args.plate_clear,
