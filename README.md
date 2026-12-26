@@ -47,6 +47,7 @@ Restart your agent or open a fresh session to discover the skill. On the P2S ena
 p2s status
 p2s ams
 p2s slice model.3mf job.gcode.3mf    # trusted plain geometry; STL also supported
+p2s slice model.3mf strong.gcode.3mf --walls 4
 p2s inspect job.gcode.3mf           # offline estimates including grams_by_filament
 p2s upload job.gcode.3mf            # preview only
 p2s start job.gcode.3mf --slots 4   # preview only, first filament → physical slot 4
@@ -55,6 +56,10 @@ p2s snapshot                        # decode one private frame in memory and dis
 ```
 
 `p2s snapshot new.jpg` saves a new owner-only JPEG. No camera feed is published. Only take pictures with permission. The local slicer targets 0.20 mm Standard and one material. Use Studio for multicolor jobs; inspection expects a single plate with consecutive material indices 1–4. `--slots 4 2` maps slicer filament 1 to physical slot 4 and filament 2 to slot 2. Compare `slicer_color` to the actual AMS `color` (RGBA). `active_tray_id` is raw, zero-based; 255 means unloaded. A spool reading is approximate. No automatic inventory writes.
+
+`slice` defaults to two wall loops. Only `--walls 2` and `--walls 4` are supported.
+The project and G-code counts must match each other and, when slicing, the request.
+Check `settings.wall_loops` in the review and inspect the actual paths at thin or loaded sections.
 
 ### Staging and adult approval
 

@@ -30,6 +30,9 @@ def parser():
     slicer = sub("slice", "Slice trusted geometry to a new .gcode.3mf and verify.")
     slicer.add_argument("model", type=Path)
     slicer.add_argument("output", type=Path)
+    slicer.add_argument(
+        "--walls", type=int, choices=artifact.WALL_COUNTS, default=2, help="Wall loops (default: 2)"
+    )
     sub("inspect", "Check a trusted job offline. Includes usage estimates.").add_argument(
         "file", type=Path
     )
@@ -112,7 +115,7 @@ def run(args):
     if action == "pair":
         return pair.pair()
     if action == "slice":
-        return artifact.slice_model(args.model, args.output)
+        return artifact.slice_model(args.model, args.output, walls=args.walls)
     if action == "inspect":
         return artifact.inspect_job(args.file)
     printer = lan.load()

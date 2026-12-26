@@ -33,6 +33,7 @@ MAX_MEMBERS = 1024
 
 # Pin the checked values independently of installed presets: a changed preset
 # must not silently change which jobs pass inspection.
+WALL_COUNTS = (2, 4)
 SETTINGS = {
     "printer_model": "Bambu Lab P2S",
     "printer_settings_id": MACHINE,
@@ -42,7 +43,6 @@ SETTINGS = {
     "layer_height": "0.2",
     "initial_layer_print_height": "0.2",
     "sparse_infill_density": "15%",
-    "wall_loops": "2",
 }
 
 
@@ -216,6 +216,9 @@ def _settings(archive: zipfile.ZipFile, settings: dict, colors: list[str]) -> di
         "textured_plate_temp": ["55"] * count,
         "textured_plate_temp_initial_layer": ["55"] * count,
     }
+    walls = settings.get("wall_loops")
+    if walls not in map(str, WALL_COUNTS):
+        raise ValueError("Missing or unsupported wall_loops")
     _check(settings, SETTINGS)
     for key, values in vectors.items():
         if key == "filament_settings_id":
@@ -228,8 +231,9 @@ def _settings(archive: zipfile.ZipFile, settings: dict, colors: list[str]) -> di
         vectors[key] *= 3
     # Studio's project default is one nozzle; the plate expands that per material.
     vectors["filament_map"] = ["1"]
-    _check(project, {**SETTINGS, **vectors})
-    return {k: settings[k] for k in (*SETTINGS, *vectors)}
+    expected = {**SETTINGS, "wall_loops": walls, **vectors}
+    _check(project, expected)
+    return {k: settings[k] for k in expected}
 
 
 def _inspect(archive: zipfile.ZipFile) -> dict:
@@ -324,8 +328,10 @@ def _flatten(kind: str, name: str) -> dict:
     return {**merged, **preset}
 
 
-def slice_model(model: Path, output: Path) -> dict:
+def slice_model(model: Path, output: Path, *, walls: int = 2) -> dict:
     """Slice a plain 3MF or STL as one material; publish only a verified new archive."""
+    if type(walls) is not int or walls not in WALL_COUNTS:
+        raise ValueError("Choose 2 or 4 walls")
     try:
         if output.exists() or output.is_symlink():
             raise ValueError("Output already exists")
@@ -342,7 +348,10 @@ def slice_model(model: Path, output: Path) -> dict:
             source = folder / ("model" + extension)
             source.write_bytes(data)
             for kind, name in (("machine", MACHINE), ("process", PROCESS), ("filament", FILAMENT)):
-                (folder / f"{kind}.json").write_text(json.dumps(_flatten(kind, name)))
+                preset = _flatten(kind, name)
+                if kind == "process":
+                    preset["wall_loops"] = str(walls)
+                (folder / f"{kind}.json").write_text(json.dumps(preset))
             job = folder / "job.gcode.3mf"
             command = [
                 "bambu-studio",
@@ -375,6 +384,8 @@ def slice_model(model: Path, output: Path) -> dict:
                 stderr=subprocess.DEVNULL,
             )
             summary = inspect_job(job)
+            if summary["settings"]["wall_loops"] != str(walls):
+                raise ValueError("Studio did not apply the requested wall_loops")
             if summary["filaments"] != [1]:
                 raise ValueError("Automatic slicing only supports one material")
             os.link(job, output)  # Atomic, same filesystem, never replaces an existing path.

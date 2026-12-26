@@ -7,6 +7,7 @@ import zipfile
 
 import pytest
 
+from cli import parser, run
 from scripts import artifact
 
 GCODE = "Metadata/plate_1.gcode"
@@ -17,7 +18,7 @@ PREVIEW = "Metadata/plate_1.json"
 SEQUENCE = "Metadata/filament_sequence.json"
 
 
-def _members(n=2):
+def _members(n=2, walls="2"):
     ids = list(range(1, n + 1))
     colors = [f"#00000{i}" for i in ids]
     maps = " ".join(["1"] * n)
@@ -36,7 +37,7 @@ def _members(n=2):
         "layer_height": "0.2",
         "initial_layer_print_height": "0.2",
         "sparse_infill_density": "15%",
-        "wall_loops": "2",
+        "wall_loops": walls,
         "nozzle_diameter": ["0.4"],
         "filament_settings_id": ["Bambu PLA Basic @BBL P2S"] * n,
         "filament_type": ["PLA"] * n,
@@ -136,6 +137,8 @@ def test_uses_independently_rounded_plate_weight(tmp_path):
         (GCODE, "55,55", "55,80"),
         (GCODE, "Textured PEI Plate", "Cool Plate"),
         (GCODE, "; wall_loops = 2\n", ""),
+        (GCODE, "wall_loops = 2", "wall_loops = 4"),
+        (PROJECT, '"wall_loops": "2"', '"wall_loops": "4"'),
         (GCODE, "; layer_height = 0.2", "; layer_height = 0.2\n; layer_height = 0.2"),
         (GCODE, "15%", "10%"),
         (GCODE, "1.00,2.00", "1.00,0.00"),
@@ -208,6 +211,35 @@ def test_reject_invalid_or_incomplete_jobs(tmp_path):
         del files[key]
         with pytest.raises(ValueError):
             artifact.inspect_job(_write(tmp_path / f"missing-{index}.3mf", files))
+
+
+@pytest.mark.parametrize("walls", ["1", "3", "04", "4.0", "5"])
+def test_reject_unsupported_wall_counts_even_if_consistent(tmp_path, walls):
+    with pytest.raises(ValueError, match="wall_loops"):
+        artifact.inspect_job(_write(tmp_path / "test.3mf", _members(walls=walls)))
+
+
+@pytest.mark.parametrize("requested,actual", [(2, 2), (4, 4), (2, 4), (4, 2)])
+def test_slice_cli_requires_requested_walls(tmp_path, monkeypatch, requested, actual):
+    source = tmp_path / "part.stl"
+    source.write_bytes(b"model")
+    output = tmp_path / "job.gcode.3mf"
+    monkeypatch.setattr(artifact, "_flatten", lambda kind, name: {})
+
+    def studio(command, *, cwd, **options):
+        assert json.loads((cwd / "process.json").read_text())["wall_loops"] == str(requested)
+        _write(cwd / "job.gcode.3mf", _members(1, str(actual)))
+
+    monkeypatch.setattr(artifact.subprocess, "run", studio)
+    flags = [] if requested == 2 else ["--walls", str(requested)]
+    args = parser().parse_args(["slice", str(source), str(output), *flags])
+    if requested == actual:
+        assert run(args)["settings"]["wall_loops"] == str(requested)
+        assert artifact.inspect_job(output)["settings"]["wall_loops"] == str(requested)
+    else:
+        with pytest.raises(ValueError, match="wall_loops"):
+            run(args)
+        assert not output.exists()
 
 
 @pytest.mark.parametrize("result", ["success", "error", "wrong_job", "race"])
